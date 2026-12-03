@@ -7,4 +7,5 @@ out
 powershell.cmd
 .vercel
 .data
+data/
 *.tsbuildinfo

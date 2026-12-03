@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Download,
   LogOut,
@@ -16,6 +16,8 @@ import {
   Plus,
   ChevronUp,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
   Save,
   Link as LinkIcon
@@ -39,37 +41,90 @@ type Setting = {
 
 export default function AdminDashboard({ email }: { email: string }) {
   const [rows, setRows] = useState<Submission[]>([]);
+  const [counts, setCounts] = useState({ total: 0, pending: 0, approved: 0, rejected: 0 });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(100);
+  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const [settings, setSettings] = useState<Setting[]>([]);
   const [tasks, setTasks] = useState<WhitelistTask[]>(DEFAULT_WHITELIST_TASKS);
   const [tab, setTab] = useState<'submissions' | 'tasks' | 'settings'>('submissions');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filter, setFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [savingTasks, setSavingTasks] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [message, setMessage] = useState('');
 
-  async function load() {
-    setLoading(true);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const loadSubmissions = useCallback(
+    async (targetPage = page, targetPageSize = pageSize, targetFilter = filter, targetQuery = debouncedSearch) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(targetPage),
+          pageSize: String(targetPageSize),
+          status: targetFilter
+        });
+        if (targetQuery) params.set('q', targetQuery);
+
+        const a = await fetch(`/api/admin/submissions?${params.toString()}`, { cache: 'no-store' });
+        const dataA = await a.json().catch(() => ({}));
+
+        if (a.ok) {
+          const list: Submission[] = dataA.submissions || [];
+          setRows(list);
+          if (dataA.counts) {
+            setCounts(dataA.counts);
+          } else {
+            setCounts({
+              total: list.length,
+              pending: list.filter(x => x.status === 'pending').length,
+              approved: list.filter(x => x.status === 'approved').length,
+              rejected: list.filter(x => x.status === 'rejected').length
+            });
+          }
+          if (dataA.pagination) {
+            setFilteredTotal(dataA.pagination.total ?? list.length);
+            setTotalPages(dataA.pagination.totalPages ?? 1);
+            if (dataA.pagination.page && dataA.pagination.page !== targetPage) {
+              setPage(dataA.pagination.page);
+            }
+          } else {
+            setFilteredTotal(list.length);
+            setTotalPages(1);
+          }
+        } else if (dataA.error) {
+          setMessage(dataA.error);
+        }
+      } catch {
+        setMessage('Failed to load submissions.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, filter, debouncedSearch]
+  );
+
+  const loadMeta = useCallback(async () => {
     try {
-      const [a, b, c] = await Promise.all([
-        fetch('/api/admin/submissions'),
-        fetch('/api/admin/settings'),
-        fetch('/api/admin/tasks')
+      const [b, c] = await Promise.all([
+        fetch('/api/admin/settings', { cache: 'no-store' }),
+        fetch('/api/admin/tasks', { cache: 'no-store' })
       ]);
-      const dataA = await a.json().catch(() => ({}));
       const dataB = await b.json().catch(() => ({}));
       const dataC = await c.json().catch(() => ({}));
 
-      if (a.ok) {
-        setRows(dataA.submissions || []);
-      } else if (dataA.error) {
-        setMessage(dataA.error);
-      }
-
       if (b.ok) {
         setSettings(dataB.settings || []);
-      } else if (dataB.error && !dataA.error) {
+      } else if (dataB.error) {
         setMessage(dataB.error);
       }
 
@@ -77,17 +132,24 @@ export default function AdminDashboard({ email }: { email: string }) {
         setTasks(dataC.tasks);
       }
     } catch {
-      setMessage('Failed to load dashboard data.');
-    } finally {
-      setLoading(false);
+      setMessage('Failed to load dashboard settings.');
     }
+  }, []);
+
+  async function load() {
+    await Promise.all([loadSubmissions(), loadMeta()]);
   }
 
   useEffect(() => {
-    load();
-  }, []);
+    loadMeta();
+  }, [loadMeta]);
+
+  useEffect(() => {
+    loadSubmissions(page, pageSize, filter, debouncedSearch);
+  }, [page, pageSize, filter, debouncedSearch, loadSubmissions]);
 
   async function update(id: string, status: string) {
+    const prevRow = rows.find(x => x.id === id);
     const r = await fetch('/api/admin/submissions', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -95,6 +157,18 @@ export default function AdminDashboard({ email }: { email: string }) {
     });
     if (r.ok) {
       setRows(p => p.map(x => (x.id === id ? { ...x, status: status as Submission['status'] } : x)));
+      if (prevRow && prevRow.status !== status) {
+        setCounts(prev => {
+          const next = { ...prev };
+          if (prevRow.status === 'pending' || prevRow.status === 'approved' || prevRow.status === 'rejected') {
+            next[prevRow.status] = Math.max(0, next[prevRow.status] - 1);
+          }
+          if (status === 'pending' || status === 'approved' || status === 'rejected') {
+            next[status] = next[status] + 1;
+          }
+          return next;
+        });
+      }
       setMessage('Submission updated.');
     } else {
       setMessage('Update failed.');
@@ -103,9 +177,20 @@ export default function AdminDashboard({ email }: { email: string }) {
 
   async function remove(id: string) {
     if (!confirm('Delete this submission permanently?')) return;
+    const prevRow = rows.find(x => x.id === id);
     const r = await fetch('/api/admin/submissions?id=' + encodeURIComponent(id), { method: 'DELETE' });
     if (r.ok) {
       setRows(p => p.filter(x => x.id !== id));
+      setFilteredTotal(t => Math.max(0, t - 1));
+      if (prevRow) {
+        setCounts(prev => {
+          const next = { ...prev, total: Math.max(0, prev.total - 1) };
+          if (prevRow.status === 'pending' || prevRow.status === 'approved' || prevRow.status === 'rejected') {
+            next[prevRow.status] = Math.max(0, next[prevRow.status] - 1);
+          }
+          return next;
+        });
+      }
       setMessage('Submission deleted.');
     } else {
       setMessage('Delete failed.');
@@ -260,37 +345,14 @@ export default function AdminDashboard({ email }: { email: string }) {
     }
   }
 
-  const filtered = useMemo(
-    () =>
-      rows.filter(
-        r =>
-          (filter === 'all' || r.status === filter) &&
-          [r.wallet_address, r.x_username || '', r.reply_link || ''].join(' ').toLowerCase().includes(search.toLowerCase())
-      ),
-    [rows, filter, search]
-  );
+  const isFiltered = filter !== 'all' || debouncedSearch.length > 0;
+  const exportAllUrl = '/api/admin/submissions?format=csv';
+  const exportFilteredParams = new URLSearchParams({ format: 'csv', status: filter });
+  if (debouncedSearch) exportFilteredParams.set('q', debouncedSearch);
+  const exportFilteredUrl = `/api/admin/submissions?${exportFilteredParams.toString()}`;
 
-  function exportCsv() {
-    const fields = ['wallet_address', 'x_username', 'reply_link', 'status', 'created_at'];
-    const csv = [
-      fields.join(','),
-      ...filtered.map(r =>
-        fields.map(k => '"' + String((r as any)[k] ?? '').replaceAll('"', '""') + '"').join(',')
-      )
-    ].join('\n');
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-    a.download = 'buzquitos-whitelist-submissions.csv';
-    a.click();
-    URL.revokeObjectURL(a.href);
-  }
-
-  const counts = {
-    total: rows.length,
-    pending: rows.filter(x => x.status === 'pending').length,
-    approved: rows.filter(x => x.status === 'approved').length,
-    rejected: rows.filter(x => x.status === 'rejected').length
-  };
+  const rangeStart = filteredTotal === 0 ? 0 : (page - 1) * pageSize + 1;
+  const rangeEnd = Math.min(page * pageSize, filteredTotal);
 
   return (
     <main className="admin-bg min-h-screen">
@@ -325,7 +387,7 @@ export default function AdminDashboard({ email }: { email: string }) {
           ].map(([l, v]) => (
             <div key={String(l)} className="admin-card p-5">
               <div className="text-[10px] font-mono tracking-widest text-white/45">{l}</div>
-              <div className="mt-2 text-3xl font-bold">{v}</div>
+              <div className="mt-2 text-3xl font-bold">{Number(v).toLocaleString()}</div>
             </div>
           ))}
         </div>
@@ -339,7 +401,7 @@ export default function AdminDashboard({ email }: { email: string }) {
                 tab === 'submissions' ? 'bg-[#c2ed55] font-bold text-black' : 'bg-white/5 text-white/65 hover:bg-white/10'
               }`}
             >
-              <Users size={15} /> Submissions ({rows.length})
+              <Users size={15} /> Submissions ({counts.total.toLocaleString()})
             </button>
             <button
               onClick={() => setTab('tasks')}
@@ -377,7 +439,7 @@ export default function AdminDashboard({ email }: { email: string }) {
               <div>
                 <h2 className="font-bold">Whitelist submissions</h2>
                 <p className="mt-1 text-xs text-white/45">
-                  Showing {filtered.length} of {rows.length} records · latest 1,000
+                  Showing {rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} of {filteredTotal.toLocaleString()} matching records · {counts.total.toLocaleString()} total in database
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -387,25 +449,41 @@ export default function AdminDashboard({ email }: { email: string }) {
                     className="admin-field !w-56 !py-2 !pl-9 text-xs"
                     placeholder="Search wallet / X / reply"
                     value={search}
-                    onChange={e => setSearch(e.target.value)}
+                    onChange={e => {
+                      setSearch(e.target.value);
+                      setPage(1);
+                    }}
                   />
                 </div>
                 <select
                   className="admin-field !w-auto !py-2 text-xs"
                   value={filter}
-                  onChange={e => setFilter(e.target.value)}
+                  onChange={e => {
+                    setFilter(e.target.value);
+                    setPage(1);
+                  }}
                 >
                   <option value="all">All statuses</option>
                   <option value="pending">Pending</option>
                   <option value="approved">Approved</option>
                   <option value="rejected">Rejected</option>
                 </select>
-                <button
-                  onClick={exportCsv}
+                {isFiltered && (
+                  <a
+                    href={exportFilteredUrl}
+                    className="flex items-center gap-2 rounded-lg border border-[#c2ed55]/40 bg-[#c2ed55]/10 px-3 py-2 text-xs font-bold text-[#c2ed55] cursor-pointer hover:bg-[#c2ed55]/20"
+                    title="Download all submissions matching the current filter/search"
+                  >
+                    <Download size={14} /> Filtered CSV ({filteredTotal.toLocaleString()})
+                  </a>
+                )}
+                <a
+                  href={exportAllUrl}
                   className="flex items-center gap-2 rounded-lg bg-[#c2ed55] px-3 py-2 text-xs font-bold text-black cursor-pointer hover:bg-[#b0dc44]"
+                  title="Download every submission in the database (no 1,000 limit)"
                 >
-                  <Download size={14} /> CSV
-                </button>
+                  <Download size={14} /> Export All CSV ({counts.total.toLocaleString()})
+                </a>
               </div>
             </div>
 
@@ -424,7 +502,7 @@ export default function AdminDashboard({ email }: { email: string }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map(r => (
+                    {rows.map(r => (
                       <tr key={r.id} className="border-t border-white/5 hover:bg-white/[0.02]">
                         <td className="px-4 py-4 font-mono font-medium">
                           {r.wallet_address.slice(0, 8)}…{r.wallet_address.slice(-6)}
@@ -503,10 +581,50 @@ export default function AdminDashboard({ email }: { email: string }) {
                   </tbody>
                 </table>
               )}
-              {!loading && filtered.length === 0 && (
+              {!loading && rows.length === 0 && (
                 <div className="p-10 text-center text-sm text-white/45">No submissions found.</div>
               )}
             </div>
+
+            {/* Pagination Footer */}
+            {filteredTotal > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 px-4 py-3 text-xs text-white/60">
+                <div className="flex items-center gap-2">
+                  <span>Rows per page:</span>
+                  <select
+                    className="admin-field !w-auto !py-1 !px-2 text-xs"
+                    value={pageSize}
+                    onChange={e => {
+                      setPageSize(Number(e.target.value));
+                      setPage(1);
+                    }}
+                  >
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                    <option value={250}>250</option>
+                  </select>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    disabled={page <= 1 || loading}
+                    onClick={() => setPage(p => Math.max(1, p - 1))}
+                    className="flex items-center gap-1 rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:bg-white/5 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft size={14} /> Prev
+                  </button>
+                  <span className="font-mono text-white/80">
+                    Page {page} of {totalPages}
+                  </span>
+                  <button
+                    disabled={page >= totalPages || loading}
+                    onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                    className="flex items-center gap-1 rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:bg-white/5 disabled:opacity-35 cursor-pointer"
+                  >
+                    Next <ChevronRight size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         )}
 
